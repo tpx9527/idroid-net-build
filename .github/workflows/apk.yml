@@ -1,0 +1,82 @@
+name: Build iDroid (network + GPU + audio)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fix permissions
+        run: chmod +x scripts/*.sh
+      - name: Toolchains
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SM="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)"
+          [ -n "$SM" ] || SM="$(ls "$SDK"/tools/bin/sdkmanager 2>/dev/null | head -1)"
+          yes | "$SM" --licenses >/dev/null 2>&1 || true
+          "$SM" --install "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.0.0" 2>&1 | tail -4 || true
+          echo "ANDROID_NDK=$SDK/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null || brew install ninja
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo none)"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Prepare v0.2 GPU/audio binaries
+        run: |
+          if [ ! -f prebuilt/audio/iDroidAudio.driver/iDroidAudio ]; then
+            curl -fsSL -o /tmp/v02.apk "https://github.com/tiann/iDroid/releases/download/v0.2/iDroid-v0.2.apk"
+            rm -rf /tmp/v02 && mkdir -p /tmp/v02 && unzip -q /tmp/v02.apk -d /tmp/v02
+            mkdir -p prebuilt/gpu/host/bin prebuilt/gpu/host/lib prebuilt/gpu/bundle prebuilt/audio
+            cp /tmp/v02/lib/arm64-v8a/libgpuhost.so            prebuilt/gpu/host/bin/gpu-host
+            cp /tmp/v02/lib/arm64-v8a/libreims_vgpu.so         prebuilt/gpu/host/lib/libreims_vgpu.so
+            cp /tmp/v02/lib/arm64-v8a/libreims_vgpu_compile.so prebuilt/gpu/host/bin/reims-vgpu-compile
+            cp -R /tmp/v02/assets/gpu/reims-graphics.bundle    prebuilt/gpu/bundle/reims-graphics.bundle
+            cp -R /tmp/v02/assets/audio/iDroidAudio.driver     prebuilt/audio/iDroidAudio.driver
+            chmod +x prebuilt/gpu/host/bin/* || true
+          fi
+      - name: Build core (ikernel, DNS, installer, fwprep)
+        run: |
+          scripts/build.sh
+          scripts/build-dns.sh
+          scripts/build-installer.sh
+          scripts/build-fwprep.sh android
+      - name: Audio driver
+        run: |
+          mkdir -p build/guest-audio
+          cp -R prebuilt/audio/. build/guest-audio/
+      - name: GPU (source build, fallback to v0.2)
+        run: |
+          set +e
+          scripts/gpu-sources.sh
+          (cd work/src/reims-vgpu && rustup toolchain install && rustup target add aarch64-linux-android)
+          timeout 600 xcodebuild -downloadComponent MetalToolchain >/dev/null 2>&1 || true
+          IOS_MIN=26.0 JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
+          OK=1
+          for f in build/gpu/host/bin/gpu-host build/gpu/host/lib/libreims_vgpu.so build/gpu/host/bin/reims-vgpu-compile build/gpu/bundle/reims-graphics.bundle; do
+            [ -e "$f" ] || OK=0
+          done
+          if [ "$OK" != "1" ]; then
+            echo "::warning::GPU source build failed - falling back to official v0.2 binaries"
+            rm -rf build/gpu && cp -R prebuilt/gpu build/gpu
+          fi
+          exit 0
+      - name: Build and verify APK
+        run: |
+          scripts/build-apk.sh | tee build/apk.log
+          ! grep '^build-apk.sh: no' build/apk.log
+          unzip -l build/apk/idroid.apk > /tmp/apklist.txt
+          for f in libikernel.so libgpuhost.so libreims_vgpu.so reims-graphics iDroidAudio idroid-dns idroid-installd libfwprep.so; do
+            grep -q "$f" /tmp/apklist.txt || { echo "MISSING $f"; exit 1; }
+          done
+          echo "APK verified"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iDroid-net-gpu-audio
+          path: build/apk/idroid.apk
+          if-no-files-found: error
